@@ -58,7 +58,11 @@ func FetchAndProcess(ctx context.Context) ([]byte, error) {
 	}
 
 	var trailingValue any
-	if err := decoder.Decode(&trailingValue); err != io.EOF {
+	err = decoder.Decode(&trailingValue)
+	if reader.N <= 0 {
+		return nil, errors.New("upstream response exceeds the configured limit")
+	}
+	if err != io.EOF {
 		if err == nil {
 			return nil, errors.New("upstream response contains trailing JSON")
 		}

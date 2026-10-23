@@ -102,7 +102,7 @@ func matchesIfNoneMatch(value string, etag string) bool {
 	}
 
 	target := removeWeakPrefix(etag)
-	for _, candidate := range strings.Split(value, ",") {
+	for candidate := range strings.SplitSeq(value, ",") {
 		candidate = strings.TrimSpace(candidate)
 		if candidate == "*" || removeWeakPrefix(candidate) == target {
 			return true
@@ -126,12 +126,12 @@ func acceptsEncoding(value string, encoding string) bool {
 	wildcardFound := false
 	wildcardQuality := 0.0
 
-	for _, item := range strings.Split(value, ",") {
-		parts := strings.Split(item, ";")
-		name := strings.TrimSpace(parts[0])
+	for item := range strings.SplitSeq(value, ",") {
+		name, parameters, _ := strings.Cut(item, ";")
+		name = strings.TrimSpace(name)
 		quality := 1.0
 
-		for _, parameter := range parts[1:] {
+		for parameter := range strings.SplitSeq(parameters, ";") {
 			key, parameterValue, found := strings.Cut(strings.TrimSpace(parameter), "=")
 			if !found || !strings.EqualFold(strings.TrimSpace(key), "q") {
 				continue

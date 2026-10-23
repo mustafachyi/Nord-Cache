@@ -1,6 +1,12 @@
 package worker
 
-import "testing"
+import (
+	"bytes"
+	"io"
+	"testing"
+
+	"github.com/andybalholm/brotli"
+)
 
 func TestCreateETagUsesContent(t *testing.T) {
 	first := createETag([]byte("catalog"))
@@ -15,5 +21,20 @@ func TestCreateETagUsesContent(t *testing.T) {
 	}
 	if len(first) < 4 || first[:3] != `W/"` {
 		t.Fatalf("ETag = %q, want a weak quoted ETag", first)
+	}
+}
+
+func TestCompressPreservesPayload(t *testing.T) {
+	payload := bytes.Repeat([]byte(`["catalog",[["Country","cc",[["City",0,1,12810,16843009]]]]]]`), 256)
+	compressed, err := compress(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := io.ReadAll(brotli.NewReader(bytes.NewReader(compressed)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(decoded, payload) {
+		t.Fatal("compression changed the catalog payload")
 	}
 }

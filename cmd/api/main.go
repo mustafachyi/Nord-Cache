@@ -40,7 +40,7 @@ func main() {
 	case <-ctx.Done():
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("server failed: %v", err)
+			log.Fatalf("server failed: %v", err)
 		}
 		return
 	}

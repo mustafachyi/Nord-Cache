@@ -103,7 +103,7 @@ A negative packed value marks an exception. Its corresponding entry in the city'
 
 ## Requirements
 
-- Go 1.26.5
+- Go 1.27.3
 - Docker, when building the container image
 
 ## Run locally
@@ -125,11 +125,11 @@ go vet ./...
 ## Build and run with Docker
 
 ```cmd
-docker build --pull -t nord-cache:1.26.5 .
+docker build --pull -t nord-cache:1.27.3 .
 ```
 
 ```cmd
-docker run --rm -p 8080:8080 nord-cache:1.26.5
+docker run --rm -p 8080:8080 nord-cache:1.27.3
 ```
 
 ## Fixed configuration

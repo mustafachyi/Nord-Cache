@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"math"
@@ -203,8 +204,9 @@ func isWireGuardKey(value string) bool {
 		return false
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(value)
-	return err == nil && len(decoded) == 32
+	var decoded [33]byte
+	length, err := base64.StdEncoding.Decode(decoded[:], []byte(value))
+	return err == nil && length == 32
 }
 
 func isCountryCode(value string) bool {
@@ -226,7 +228,7 @@ func isHostname(value string) bool {
 		return false
 	}
 
-	for _, label := range strings.Split(value, ".") {
+	for label := range strings.SplitSeq(value, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
@@ -283,7 +285,8 @@ func parseServerIdentity(hostname string, countryCode string) (string, int, bool
 
 	if strings.HasSuffix(hostname, ".nordvpn.com") {
 		baseHostname := strings.TrimSuffix(hostname, ".nordvpn.com")
-		if extractedNumber != "" && hostnamePrefix+extractedNumber == baseHostname {
+		numberHasLeadingZero := len(extractedNumber) > 1 && extractedNumber[0] == '0'
+		if extractedNumber != "" && !numberHasLeadingZero && hostnamePrefix+extractedNumber == baseHostname {
 			return extractedNumber, numberValue, true, "", nil
 		}
 		if !isSafeIdentifier(baseHostname) {
@@ -372,9 +375,9 @@ func assignDeduplicationSuffixes(servers []processedServer) {
 
 		nameCounts := make(map[string]int)
 		for index := cityStart; index < cityEnd; index++ {
-			baseName := servers[index].countryCode + servers[index].number
-			count := nameCounts[baseName]
-			nameCounts[baseName] = count + 1
+			number := servers[index].number
+			count := nameCounts[number]
+			nameCounts[number] = count + 1
 			if count > 0 {
 				servers[index].deduplicationSuffix = "_" + strconv.Itoa(count)
 			}
@@ -447,16 +450,20 @@ func buildCountryNodes(servers []processedServer, keyIndexes map[string]int) []c
 }
 
 func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
-	buffer := make([]byte, 0, 2*1024*1024)
-	buffer = append(buffer, '[')
-
-	var keyCollection strings.Builder
-	keyCollection.Grow(len(keys) * 43)
-	for _, key := range keys {
-		keyCollection.WriteString(strings.TrimSuffix(key, "="))
+	bufferCapacity := len(keys)*43 + 6
+	for _, country := range countries {
+		bufferCapacity += len(country.name) + len(country.countryCode) + 8
+		for _, city := range country.cities {
+			bufferCapacity += len(city.name) + 32 + len(city.servers)*24
+		}
 	}
-	buffer = strconv.AppendQuote(buffer, keyCollection.String())
-	buffer = append(buffer, ',', '[')
+	buffer := make([]byte, 0, bufferCapacity)
+	buffer = append(buffer, '[', '"')
+
+	for _, key := range keys {
+		buffer = append(buffer, strings.TrimSuffix(key, "=")...)
+	}
+	buffer = append(buffer, '"', ',', '[')
 
 	for countryIndex, country := range countries {
 		if countryIndex > 0 {
@@ -464,7 +471,11 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 		}
 
 		buffer = append(buffer, '[')
-		buffer = strconv.AppendQuote(buffer, country.name)
+		var err error
+		buffer, err = jsontext.AppendQuote(buffer, country.name)
+		if err != nil {
+			return nil, fmt.Errorf("encode country name: %w", err)
+		}
 		buffer = append(buffer, ',')
 		buffer = strconv.AppendQuote(buffer, country.countryCode)
 		buffer = append(buffer, ',', '[')
@@ -482,7 +493,10 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 			})
 
 			buffer = append(buffer, '[')
-			buffer = strconv.AppendQuote(buffer, city.name)
+			buffer, err = jsontext.AppendQuote(buffer, city.name)
+			if err != nil {
+				return nil, fmt.Errorf("encode city name: %w", err)
+			}
 			buffer = append(buffer, ',')
 			buffer = strconv.AppendInt(buffer, int64(defaultKeyIndex), 10)
 			buffer = append(buffer, ',')
