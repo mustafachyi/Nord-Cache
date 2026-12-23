@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"nord-api/internal/cache"
@@ -125,5 +126,67 @@ func TestCatalogReturnsJSONWhileInitializing(t *testing.T) {
 	}
 	if response.Body.String() != "{\"error\":\"Initializing\"}\n" {
 		t.Fatalf("body = %q", response.Body.String())
+	}
+}
+
+func TestCatalogNegotiation(t *testing.T) {
+	store := cache.New()
+	store.Set(&cache.Data{RawPayload: []byte("raw"), BrotliPayload: []byte("br"), GzipPayload: []byte("gzip"), ETag: `W/"current"`})
+	mux := NewMux(store)
+	for _, tc := range []struct {
+		accept   []string
+		status   int
+		encoding string
+	}{
+		{[]string{"gzip"}, 200, "gzip"},
+		{[]string{"br;q=0.2", "gzip"}, 200, "gzip"},
+		{[]string{"gzip;q=0.2, identity;q=0.8"}, 200, ""},
+		{[]string{"br;q=0, *;q=1"}, 200, "gzip"},
+		{[]string{"br;q=NaN,gzip;q=2"}, 200, ""},
+		{[]string{"*;q=0"}, 406, ""},
+		{[]string{"br;q=1e0, gzip;q=0.1234"}, 200, ""},
+		{[]string{"gzip;q=0.999,br;q=1.000"}, 200, "br"},
+		{[]string{"br;q=1.001,gzip;q=0.001"}, 200, "gzip"},
+		{[]string{"identity;q=0, deflate"}, 406, ""},
+		{[]string{"*;q=0, BR"}, 200, "br"},
+	} {
+		req := httptest.NewRequest("GET", "/api/servers", nil)
+		req.Header["Accept-Encoding"] = tc.accept
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != tc.status || w.Header().Get("Content-Encoding") != tc.encoding || w.Header().Get("Vary") != "Accept-Encoding" {
+			t.Errorf("%v: %d %v", tc.accept, w.Code, w.Header())
+		}
+		if w.Header().Get("Content-Length") != strconv.Itoa(w.Body.Len()) {
+			t.Fatalf("wrong content length for %v", tc.accept)
+		}
+		if tc.status == 200 && tc.encoding != "" && w.Body.String() != tc.encoding {
+			t.Fatalf("wrong representation for %v", tc.accept)
+		}
+	}
+	req := httptest.NewRequest("GET", "/api/servers", nil)
+	req.Header.Add("If-None-Match", `"other,*,tag"`)
+	req.Header.Add("If-None-Match", `"current"`)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != 304 || matchesIfNoneMatch(`"other,*,tag"`, `"current"`) {
+		t.Fatal("incorrect validator matching")
+	}
+}
+
+func TestColdRoutes(t *testing.T) {
+	mux := NewMux(cache.New())
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		body         string
+	}{
+		{"HEAD", "/api/servers", 503, ""}, {"OPTIONS", "/api/servers", 204, ""}, {"GET", "/health", 200, "OK"}, {"HEAD", "/health", 200, ""},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.status || w.Body.String() != tc.body {
+			t.Fatalf("%s %s: %d %q", tc.method, tc.path, w.Code, w.Body.String())
+		}
 	}
 }

@@ -46,28 +46,17 @@ type processedServer struct {
 	numberValue         int
 	numberIsInteger     bool
 	publicKey           string
-	load                int
-	groupMask           int
-	ipNumber            uint32
-	hostnameOverride    string
-	deduplicationSuffix string
-}
-
-type serverNode struct {
-	number              string
-	numberValue         int
-	numberIsInteger     bool
-	load                int
-	ipNumber            uint32
 	keyIndex            int
+	load                int
 	groupMask           int
+	ipNumber            uint32
 	hostnameOverride    string
 	deduplicationSuffix string
 }
 
 type cityNode struct {
 	name    string
-	servers []serverNode
+	servers []processedServer
 }
 
 type countryNode struct {

@@ -1,20 +1,24 @@
 package nord
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-const maxPackedNumberDelta = math.MaxInt32 >> 7
+const (
+	maxPackedNumberDelta = math.MaxInt32 >> 7
+	maxSafeServerNumber  = 1<<53 - 1
+)
 
 func extractNumber(value string) string {
 	start := -1
@@ -86,95 +90,113 @@ func sanitizeIdentifier(value string) string {
 	return string(buffer)
 }
 
+type locationName struct{ sortKey, identifier string }
+
+type catalogBuilder struct {
+	servers []processedServer
+	names   map[string]locationName
+	codes   map[string]string
+}
+
+func newCatalogBuilder(capacity int) *catalogBuilder {
+	return &catalogBuilder{
+		servers: make([]processedServer, 0, capacity),
+		names:   make(map[string]locationName),
+		codes:   make(map[string]string),
+	}
+}
+
+func (b *catalogBuilder) location(value string) (string, string) {
+	name, ok := b.names[value]
+	if !ok {
+		name = locationName{normalizeName(value), sanitizeIdentifier(value)}
+		b.names[value] = name
+	}
+	return name.sortKey, name.identifier
+}
+
 func Process(rawServers []RawServer) ([]byte, error) {
-	processedServers := make([]processedServer, 0, len(rawServers))
-	normalizedNameCache := make(map[string]string)
-	sanitizedIdentifierCache := make(map[string]string)
-
-	getNormalizedName := func(value string) string {
-		if normalized, exists := normalizedNameCache[value]; exists {
-			return normalized
+	builder := newCatalogBuilder(len(rawServers))
+	for i := range rawServers {
+		if err := builder.add(i, &rawServers[i]); err != nil {
+			return nil, err
 		}
+	}
+	return builder.encode()
+}
 
-		normalized := normalizeName(value)
-		normalizedNameCache[value] = normalized
-		return normalized
+func (b *catalogBuilder) add(index int, server *RawServer) error {
+	if len(server.Locations) == 0 {
+		return nil
 	}
 
-	getSanitizedIdentifier := func(value string) string {
-		if sanitized, exists := sanitizedIdentifierCache[value]; exists {
-			return sanitized
-		}
-
-		sanitized := sanitizeIdentifier(value)
-		sanitizedIdentifierCache[value] = sanitized
-		return sanitized
+	publicKey := findPublicKey(server.Technologies)
+	if publicKey == "" {
+		return nil
+	}
+	if !isWireGuardKey(publicKey) {
+		return fmt.Errorf("server %d contains an invalid public key", index)
+	}
+	if server.Load < 0 || server.Load > 100 {
+		return fmt.Errorf("server %d contains an invalid load", index)
+	}
+	if !isHostname(server.Hostname) {
+		return fmt.Errorf("server %d contains an invalid hostname", index)
 	}
 
-	for index, server := range rawServers {
-		if len(server.Locations) == 0 {
-			continue
-		}
-
-		publicKey := findPublicKey(server.Technologies)
-		if publicKey == "" {
-			continue
-		}
-		if !isWireGuardKey(publicKey) {
-			return nil, fmt.Errorf("server %d contains an invalid public key", index)
-		}
-		if server.Load < 0 || server.Load > 100 {
-			return nil, fmt.Errorf("server %d contains an invalid load", index)
-		}
-		if !isHostname(server.Hostname) {
-			return nil, fmt.Errorf("server %d contains an invalid hostname", index)
-		}
-
-		location := server.Locations[0]
-		countryCode := strings.ToLower(location.Country.Code)
+	location := server.Locations[0]
+	countryCode, ok := b.codes[location.Country.Code]
+	if !ok {
+		countryCode = strings.ToLower(location.Country.Code)
 		if !isCountryCode(countryCode) {
-			return nil, fmt.Errorf("server %d contains an invalid country code", index)
+			return fmt.Errorf("server %d contains an invalid country code", index)
 		}
-
-		countrySort := getNormalizedName(location.Country.Name)
-		citySort := getNormalizedName(location.Country.City.Name)
-		if countrySort == "" || citySort == "" {
-			return nil, fmt.Errorf("server %d contains an invalid location", index)
-		}
-		country := getSanitizedIdentifier(location.Country.Name)
-		city := getSanitizedIdentifier(location.Country.City.Name)
-
-		address, err := netip.ParseAddr(server.Station)
-		if err != nil || !address.Is4() {
-			return nil, fmt.Errorf("server %d contains an invalid IPv4 address", index)
-		}
-		addressBytes := address.As4()
-
-		number, numberValue, numberIsInteger, hostnameOverride, err := parseServerIdentity(
-			server.Hostname,
-			countryCode,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("server %d: %w", index, err)
-		}
-
-		processedServers = append(processedServers, processedServer{
-			country:          country,
-			city:             city,
-			countrySort:      countrySort,
-			citySort:         citySort,
-			countryCode:      countryCode,
-			number:           number,
-			numberValue:      numberValue,
-			numberIsInteger:  numberIsInteger,
-			publicKey:        publicKey,
-			load:             server.Load,
-			groupMask:        buildGroupMask(server.Groups),
-			ipNumber:         binary.BigEndian.Uint32(addressBytes[:]),
-			hostnameOverride: hostnameOverride,
-		})
+		b.codes[location.Country.Code] = countryCode
 	}
 
+	countrySort, country := b.location(location.Country.Name)
+	citySort, city := b.location(location.Country.City.Name)
+	if countrySort == "" || citySort == "" {
+		return fmt.Errorf("server %d contains an invalid location", index)
+	}
+	address, err := netip.ParseAddr(server.Station)
+	if err != nil || !address.Is4() {
+		return fmt.Errorf("server %d contains an invalid IPv4 address", index)
+	}
+	addressBytes := address.As4()
+
+	number, numberValue, numberIsInteger, hostnameOverride, err := parseServerIdentity(
+		server.Hostname,
+		countryCode,
+	)
+	if err != nil {
+		return fmt.Errorf("server %d: %w", index, err)
+	}
+
+	if numberIsInteger && int64(numberValue) > maxSafeServerNumber {
+		return fmt.Errorf("server %d exceeds the safe server number range", index)
+	}
+
+	b.servers = append(b.servers, processedServer{
+		country:          country,
+		city:             city,
+		countrySort:      countrySort,
+		citySort:         citySort,
+		countryCode:      countryCode,
+		number:           number,
+		numberValue:      numberValue,
+		numberIsInteger:  numberIsInteger,
+		publicKey:        publicKey,
+		load:             server.Load,
+		groupMask:        buildGroupMask(server.Groups),
+		ipNumber:         binary.BigEndian.Uint32(addressBytes[:]),
+		hostnameOverride: hostnameOverride,
+	})
+	return nil
+}
+
+func (b *catalogBuilder) encode() ([]byte, error) {
+	processedServers := b.servers
 	if len(processedServers) == 0 {
 		return nil, errors.New("upstream catalog contains no usable servers")
 	}
@@ -296,7 +318,7 @@ func parseServerIdentity(hostname string, countryCode string) (string, int, bool
 	}
 
 	if extractedNumber != "" {
-		return extractedNumber, numberValue, true, hostname, nil
+		return strconv.Itoa(numberValue), numberValue, true, hostname, nil
 	}
 
 	return "wg", 0, false, hostname, nil
@@ -323,8 +345,8 @@ func buildGroupMask(groups []Group) int {
 
 func sortProcessedServers(servers []processedServer) {
 	sort.Slice(servers, func(firstIndex int, secondIndex int) bool {
-		first := servers[firstIndex]
-		second := servers[secondIndex]
+		first := &servers[firstIndex]
+		second := &servers[secondIndex]
 
 		if first.countrySort != second.countrySort {
 			return first.countrySort < second.countrySort
@@ -347,6 +369,9 @@ func sortProcessedServers(servers []processedServer) {
 		if first.number != second.number {
 			return first.number < second.number
 		}
+		if first.numberIsInteger != second.numberIsInteger {
+			return first.numberIsInteger
+		}
 		if first.hostnameOverride != second.hostnameOverride {
 			return first.hostnameOverride < second.hostnameOverride
 		}
@@ -364,60 +389,50 @@ func sortProcessedServers(servers []processedServer) {
 }
 
 func assignDeduplicationSuffixes(servers []processedServer) {
-	for cityStart := 0; cityStart < len(servers); {
-		cityEnd := cityStart + 1
-		for cityEnd < len(servers) &&
-			servers[cityEnd].country == servers[cityStart].country &&
-			servers[cityEnd].countryCode == servers[cityStart].countryCode &&
-			servers[cityEnd].city == servers[cityStart].city {
-			cityEnd++
+	count := 0
+	for i := 1; i < len(servers); i++ {
+		prev, current := &servers[i-1], &servers[i]
+		if current.country != prev.country || current.countryCode != prev.countryCode || current.city != prev.city || current.number != prev.number {
+			count = 0
+			continue
 		}
-
-		nameCounts := make(map[string]int)
-		for index := cityStart; index < cityEnd; index++ {
-			number := servers[index].number
-			count := nameCounts[number]
-			nameCounts[number] = count + 1
-			if count > 0 {
-				servers[index].deduplicationSuffix = "_" + strconv.Itoa(count)
-			}
-		}
-
-		cityStart = cityEnd
+		count++
+		current.deduplicationSuffix = "_" + strconv.Itoa(count)
 	}
 }
 
 func buildPublicKeyIndex(servers []processedServer) ([]string, map[string]int) {
-	keyFrequencies := make(map[string]int)
-	for _, server := range servers {
-		keyFrequencies[server.publicKey]++
+	indexes := make(map[string]int, len(servers))
+	type keyCount struct {
+		key   string
+		count int
 	}
-
-	keys := make([]string, 0, len(keyFrequencies))
-	for key := range keyFrequencies {
-		keys = append(keys, key)
+	for i := range servers {
+		indexes[servers[i].publicKey]++
 	}
-	sort.Slice(keys, func(firstIndex int, secondIndex int) bool {
-		first := keys[firstIndex]
-		second := keys[secondIndex]
-		if keyFrequencies[first] != keyFrequencies[second] {
-			return keyFrequencies[first] > keyFrequencies[second]
+	keys := make([]keyCount, 0, len(indexes))
+	for key, count := range indexes {
+		keys = append(keys, keyCount{key, count})
+	}
+	slices.SortFunc(keys, func(a, b keyCount) int {
+		if diff := cmp.Compare(b.count, a.count); diff != 0 {
+			return diff
 		}
-		return first < second
+		return strings.Compare(a.key, b.key)
 	})
-
-	indexes := make(map[string]int, len(keys))
-	for index, key := range keys {
-		indexes[key] = index
+	ordered := make([]string, len(keys))
+	for i, k := range keys {
+		indexes[k.key] = i
+		ordered[i] = k.key
 	}
-
-	return keys, indexes
+	return ordered, indexes
 }
 
 func buildCountryNodes(servers []processedServer, keyIndexes map[string]int) []countryNode {
 	countries := make([]countryNode, 0)
 
-	for _, server := range servers {
+	for i := range servers {
+		server := &servers[i]
 		if len(countries) == 0 ||
 			countries[len(countries)-1].name != server.country ||
 			countries[len(countries)-1].countryCode != server.countryCode {
@@ -433,17 +448,8 @@ func buildCountryNodes(servers []processedServer, keyIndexes map[string]int) []c
 		}
 
 		city := &country.cities[len(country.cities)-1]
-		city.servers = append(city.servers, serverNode{
-			number:              server.number,
-			numberValue:         server.numberValue,
-			numberIsInteger:     server.numberIsInteger,
-			load:                server.load,
-			ipNumber:            server.ipNumber,
-			keyIndex:            keyIndexes[server.publicKey],
-			groupMask:           server.groupMask,
-			hostnameOverride:    server.hostnameOverride,
-			deduplicationSuffix: server.deduplicationSuffix,
-		})
+		server.keyIndex = keyIndexes[server.publicKey]
+		city.servers = servers[i-len(city.servers) : i+1 : i+1]
 	}
 
 	return countries
@@ -457,6 +463,7 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 			bufferCapacity += len(city.name) + 32 + len(city.servers)*24
 		}
 	}
+	keyCounts := make([]int, len(keys))
 	buffer := make([]byte, 0, bufferCapacity)
 	buffer = append(buffer, '[', '"')
 
@@ -485,12 +492,7 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 				buffer = append(buffer, ',')
 			}
 
-			defaultKeyIndex := selectDefault(city.servers, func(server serverNode) int {
-				return server.keyIndex
-			})
-			defaultGroupMask := selectDefault(city.servers, func(server serverNode) int {
-				return server.groupMask
-			})
+			defaultKeyIndex, defaultGroupMask := cityDefaults(city.servers, keyCounts)
 
 			buffer = append(buffer, '[')
 			buffer, err = jsontext.AppendQuote(buffer, city.name)
@@ -502,11 +504,12 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 			buffer = append(buffer, ',')
 			buffer = strconv.AppendInt(buffer, int64(defaultGroupMask), 10)
 
-			exceptions := make([][]any, 0)
+			var exceptions []byte
 			lastNumber := 0
 			var lastIP uint32
 
-			for _, server := range city.servers {
+			for i := range city.servers {
+				server := &city.servers[i]
 				isException := !server.numberIsInteger ||
 					server.keyIndex != defaultKeyIndex ||
 					server.groupMask != defaultGroupMask ||
@@ -519,41 +522,10 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 					buffer = appendPackedServer(buffer, packedValue, ipDelta)
 					lastIP = server.ipNumber
 
-					var identifier any
 					if server.numberIsInteger {
-						identifier = server.numberValue
 						lastNumber = server.numberValue
-					} else {
-						identifier = server.number
 					}
-
-					keyOverride := -1
-					if server.keyIndex != defaultKeyIndex {
-						keyOverride = server.keyIndex
-					}
-					groupOverride := -1
-					if server.groupMask != defaultGroupMask {
-						groupOverride = server.groupMask
-					}
-
-					exception := []any{identifier}
-					switch {
-					case server.deduplicationSuffix != "":
-						exception = append(
-							exception,
-							keyOverride,
-							groupOverride,
-							server.hostnameOverride,
-							server.deduplicationSuffix,
-						)
-					case server.hostnameOverride != "":
-						exception = append(exception, keyOverride, groupOverride, server.hostnameOverride)
-					case groupOverride != -1:
-						exception = append(exception, keyOverride, groupOverride)
-					case keyOverride != -1:
-						exception = append(exception, keyOverride)
-					}
-					exceptions = append(exceptions, exception)
+					exceptions = appendException(exceptions, server, defaultKeyIndex, defaultGroupMask)
 					continue
 				}
 
@@ -569,12 +541,8 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 			}
 
 			if len(exceptions) > 0 {
-				exceptionJSON, err := json.Marshal(exceptions)
-				if err != nil {
-					return nil, fmt.Errorf("encode server exceptions: %w", err)
-				}
-				buffer = append(buffer, ',')
-				buffer = append(buffer, exceptionJSON...)
+				buffer = append(buffer, exceptions...)
+				buffer = append(buffer, ']')
 			}
 
 			buffer = append(buffer, ']')
@@ -587,22 +555,24 @@ func buildJSON(keys []string, countries []countryNode) ([]byte, error) {
 	return buffer, nil
 }
 
-func selectDefault(servers []serverNode, valueOf func(serverNode) int) int {
-	counts := make(map[int]int)
-	selectedValue := 0
-	selectedCount := -1
-
-	for _, server := range servers {
-		value := valueOf(server)
-		counts[value]++
-		count := counts[value]
-		if count > selectedCount || (count == selectedCount && value < selectedValue) {
-			selectedValue = value
-			selectedCount = count
+func cityDefaults(servers []processedServer, keyCounts []int) (int, int) {
+	var groups [32]int
+	key, mask := 0, 0
+	for i := range servers {
+		k, g := servers[i].keyIndex, servers[i].groupMask
+		keyCounts[k]++
+		groups[g]++
+		if keyCounts[k] > keyCounts[key] || (keyCounts[k] == keyCounts[key] && k < key) {
+			key = k
+		}
+		if groups[g] > groups[mask] || (groups[g] == groups[mask] && g < mask) {
+			mask = g
 		}
 	}
-
-	return selectedValue
+	for i := range servers {
+		keyCounts[servers[i].keyIndex] = 0
+	}
+	return key, mask
 }
 
 func appendPackedServer(buffer []byte, packedValue int, ipDelta int64) []byte {
@@ -610,4 +580,39 @@ func appendPackedServer(buffer []byte, packedValue int, ipDelta int64) []byte {
 	buffer = strconv.AppendInt(buffer, int64(packedValue), 10)
 	buffer = append(buffer, ',')
 	return strconv.AppendInt(buffer, ipDelta, 10)
+}
+
+func appendException(dst []byte, server *processedServer, defaultKey, defaultGroup int) []byte {
+	if len(dst) == 0 {
+		dst = append(dst, ',', '[')
+	} else {
+		dst = append(dst, ',')
+	}
+	dst = append(dst, '[')
+	if server.numberIsInteger {
+		dst = strconv.AppendInt(dst, int64(server.numberValue), 10)
+	} else {
+		dst = strconv.AppendQuote(dst, server.number)
+	}
+	key, group := server.keyIndex, server.groupMask
+	if key == defaultKey {
+		key = -1
+	}
+	if group == defaultGroup {
+		group = -1
+	}
+	hasHost := server.hostnameOverride != "" || server.deduplicationSuffix != ""
+	if key != -1 || group != -1 || hasHost {
+		dst = strconv.AppendInt(append(dst, ','), int64(key), 10)
+	}
+	if group != -1 || hasHost {
+		dst = strconv.AppendInt(append(dst, ','), int64(group), 10)
+	}
+	if hasHost {
+		dst = strconv.AppendQuote(append(dst, ','), server.hostnameOverride)
+	}
+	if server.deduplicationSuffix != "" {
+		dst = strconv.AppendQuote(append(dst, ','), server.deduplicationSuffix)
+	}
+	return append(dst, ']')
 }

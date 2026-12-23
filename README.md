@@ -8,12 +8,12 @@ Nord Cache fetches NordVPN WireGuard server metadata, validates and compacts it,
 - Retains only servers with a location and valid WireGuard public key.
 - Validates hostnames, IPv4 addresses, loads, country codes, and public keys before publishing a new catalog.
 - Produces deterministic output independent of upstream server ordering.
-- Stores raw and Brotli-encoded representations in memory behind an atomic pointer.
-- Uses a weak SHA-256 content ETag shared by the equivalent raw and Brotli representations.
-- Skips Brotli recompression and store replacement when the processed catalog is unchanged.
+- Stores raw, Brotli, and gzip representations in memory behind an atomic pointer.
+- Uses a weak SHA-256 content ETag shared by the equivalent representations.
+- Skips recompression and store replacement when the processed catalog is unchanged.
 - Keeps the previous valid catalog available when a refresh fails.
 
-The service has no persistent state. After a restart, `/api/servers` returns `503 Service Unavailable` until the first successful refresh completes.
+The service has no persistent state. After a restart, `GET` and `HEAD` requests to `/api/servers` return `503 Service Unavailable` until the first successful refresh completes.
 
 ## Output format
 
@@ -21,20 +21,22 @@ The response body is a compact JSON tuple:
 
 ```json
 [
-  "concatenated-public-keys",
+  "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
   [
     [
-      "Country_Name",
-      "cc",
+      "United_States",
+      "us",
       [
         [
-          "City_Name",
+          "New_York",
           0,
           1,
           12810,
           16843009,
+          -108,
+          1,
           [
-            ["identifier", -1, -1, "hostname", "_1"]
+            [100, -1, -1, "", "_1"]
           ]
         ]
       ]
@@ -79,7 +81,9 @@ The packed value is:
 
 The low seven bits contain the load. The remaining bits contain the numeric server-number delta.
 
-A negative packed value marks an exception. Its corresponding entry in the city's trailing exception array supplies the server identifier and any key, group, hostname, or deduplication overrides.
+Server numbers and IPv4 addresses start at zero for each city.
+
+A negative packed value marks an exception. Its corresponding entry in the city's trailing exception array supplies the server identifier and any key, group, hostname, or deduplication overrides. A numeric identifier sets the next server-number base. A string identifier leaves it unchanged.
 
 ### Group mask
 
@@ -99,11 +103,11 @@ A negative packed value marks an exception. Its corresponding entry in the city'
 | `HEAD` | `/api/servers` | Catalog headers without a body |
 | `OPTIONS` | `/api/servers` | CORS preflight response |
 
-`/api/servers` supports `If-None-Match` and Brotli content negotiation. It returns `503` until the first successful refresh.
+`/api/servers` supports `If-None-Match` and content negotiation for Brotli, gzip, and identity. It returns `406` when no representation is acceptable.
 
 ## Requirements
 
-- Go 1.27.3
+- Go 1.27.5
 - Docker, when building the container image
 
 ## Run locally
@@ -125,11 +129,11 @@ go vet ./...
 ## Build and run with Docker
 
 ```cmd
-docker build --pull -t nord-cache:1.27.3 .
+docker build --pull -t nord-cache:1.27.5 .
 ```
 
 ```cmd
-docker run --rm -p 8080:8080 nord-cache:1.27.3
+docker run --rm -p 8080:8080 nord-cache:1.27.5
 ```
 
 ## Fixed configuration

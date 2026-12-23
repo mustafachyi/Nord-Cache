@@ -1,11 +1,18 @@
 package cache
 
-import "sync/atomic"
+import (
+	"strconv"
+	"sync/atomic"
+)
 
 type Data struct {
 	RawPayload    []byte
 	BrotliPayload []byte
+	GzipPayload   []byte
 	ETag          string
+	RawLength     string
+	BrotliLength  string
+	GzipLength    string
 }
 
 type Store struct {
@@ -21,5 +28,13 @@ func (s *Store) Get() *Data {
 }
 
 func (s *Store) Set(data *Data) {
-	s.data.Store(data)
+	if data == nil {
+		s.data.Store(nil)
+		return
+	}
+	snapshot := *data
+	snapshot.RawLength = strconv.Itoa(len(data.RawPayload))
+	snapshot.BrotliLength = strconv.Itoa(len(data.BrotliPayload))
+	snapshot.GzipLength = strconv.Itoa(len(data.GzipPayload))
+	s.data.Store(&snapshot)
 }

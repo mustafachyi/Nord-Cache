@@ -38,12 +38,19 @@ func TestFetchAndProcessValidatesResponse(t *testing.T) {
 		wantError     string
 	}{
 		{name: "valid", status: http.StatusOK, body: string(body), contentLength: int64(len(body))},
+		{name: "missing fields after complete row", status: 200, body: string(body[:len(body)-1]) + `,{},null,{"locations":[{}],"technologies":[{"metadata":[{"name":"public_key"}]}]}]`},
+		{name: "missing hostname after complete row", status: 200, body: string(body[:len(body)-1]) + "," + strings.Replace(string(body[1:]), `"hostname":"us100.nordvpn.com",`, "", 1), wantError: "invalid hostname"},
 		{name: "whitespace", status: http.StatusOK, body: string(body) + " \n\t", contentLength: -1},
 		{name: "status", status: http.StatusBadGateway, wantError: "HTTP 502"},
 		{name: "declared size", status: http.StatusOK, body: string(body), contentLength: upstreamResponseMaxBytes + 1, wantError: "exceeds"},
 		{name: "trailing JSON", status: http.StatusOK, body: string(body) + "[]", contentLength: -1, wantError: "trailing JSON"},
 		{name: "trailing garbage", status: http.StatusOK, body: string(body) + "invalid", contentLength: -1, wantError: "decode upstream response"},
 		{name: "truncated", status: http.StatusOK, body: string(body[:len(body)-1]), contentLength: -1, wantError: "decode upstream response"},
+		{name: "wrong shape", status: 200, body: "{}", wantError: "expected a server array"},
+		{name: "row limit", status: 200, body: "[" + strings.Repeat("null,", maxServers) + "null]", wantError: "server count exceeds"},
+		{name: "missing load", status: 200, body: strings.Replace(string(body), `"load":10,`, "", 1), wantError: "invalid load"},
+		{name: "null load", status: 200, body: strings.Replace(string(body), `"load":10`, `"load":null`, 1), wantError: "invalid load"},
+		{name: "invalid load type", status: 200, body: `[{"load":"high"}]`, wantError: "decode upstream response"},
 		{name: "empty catalog", status: http.StatusOK, body: "[]", contentLength: -1, wantError: "no usable servers"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

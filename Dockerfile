@@ -1,4 +1,4 @@
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 RUN apk add --no-cache ca-certificates
 RUN addgroup -S -g 10001 appgroup && adduser -S -D -H -u 10001 -G appgroup -s /sbin/nologin appuser

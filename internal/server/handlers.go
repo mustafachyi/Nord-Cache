@@ -27,33 +27,48 @@ func NewMux(store *cache.Store) *http.ServeMux {
 	}
 
 	catalogHandler := func(response http.ResponseWriter, request *http.Request) {
-		setCatalogCORSHeaders(response.Header())
-
+		headers := response.Header()
+		values := make([]string, 0, 12)
+		set := func(name, value string) {
+			i := len(values)
+			values = append(values, value)
+			headers[name] = values[i : i+1 : i+1]
+		}
+		set("Access-Control-Allow-Headers", "If-None-Match")
+		set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+		set("Access-Control-Allow-Origin", "*")
+		set("Access-Control-Max-Age", "86400")
 		if request.Method == http.MethodOptions {
-			response.Header().Set("Allow", "GET, HEAD, OPTIONS")
+			set("Allow", "GET, HEAD, OPTIONS")
 			response.WriteHeader(http.StatusNoContent)
 			return
 		}
-
 		data := store.Get()
 		if data == nil {
-			writeJSONError(response, http.StatusServiceUnavailable, "Initializing")
+			writeJSONError(response, request.Method, http.StatusServiceUnavailable, "Initializing")
 			return
 		}
-
-		setCatalogHeaders(response.Header(), data.ETag)
-		if matchesIfNoneMatch(request.Header.Get("If-None-Match"), data.ETag) {
-			response.WriteHeader(http.StatusNotModified)
+		set("Vary", "Accept-Encoding")
+		payload, encoding, length := selectPayload(request.Header["Accept-Encoding"], data)
+		if payload == nil {
+			writeJSONError(response, request.Method, http.StatusNotAcceptable, "No acceptable encoding")
 			return
 		}
-
-		payload := data.RawPayload
-		if acceptsEncoding(request.Header.Get("Accept-Encoding"), "br") {
-			payload = data.BrotliPayload
-			response.Header().Set("Content-Encoding", "br")
+		set("Access-Control-Expose-Headers", "ETag")
+		set("Cache-Control", catalogCacheControl)
+		set("Content-Type", "application/json; charset=utf-8")
+		set("Etag", data.ETag)
+		set("X-Content-Type-Options", "nosniff")
+		for _, value := range request.Header["If-None-Match"] {
+			if matchesIfNoneMatch(value, data.ETag) {
+				response.WriteHeader(http.StatusNotModified)
+				return
+			}
 		}
-
-		response.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if encoding != "" {
+			set("Content-Encoding", encoding)
+		}
+		set("Content-Length", length)
 		if request.Method == http.MethodHead {
 			response.WriteHeader(http.StatusOK)
 			return
@@ -72,28 +87,16 @@ func NewMux(store *cache.Store) *http.ServeMux {
 	return mux
 }
 
-func setCatalogHeaders(headers http.Header, etag string) {
-	headers.Set("Access-Control-Expose-Headers", "ETag")
-	headers.Set("Cache-Control", catalogCacheControl)
-	headers.Set("Content-Type", "application/json; charset=utf-8")
-	headers.Set("ETag", etag)
-	headers.Set("Vary", "Accept-Encoding")
-	headers.Set("X-Content-Type-Options", "nosniff")
-}
-
-func setCatalogCORSHeaders(headers http.Header) {
-	headers.Set("Access-Control-Allow-Headers", "If-None-Match")
-	headers.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-	headers.Set("Access-Control-Allow-Origin", "*")
-	headers.Set("Access-Control-Max-Age", "86400")
-}
-
-func writeJSONError(response http.ResponseWriter, status int, message string) {
+func writeJSONError(response http.ResponseWriter, method string, status int, message string) {
 	response.Header().Set("Cache-Control", "no-store")
 	response.Header().Set("Content-Type", "application/json; charset=utf-8")
 	response.Header().Set("X-Content-Type-Options", "nosniff")
+	body := `{"error":` + strconv.Quote(message) + "}\n"
+	response.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	response.WriteHeader(status)
-	_, _ = io.WriteString(response, `{"error":`+strconv.Quote(message)+"}\n")
+	if method != http.MethodHead {
+		_, _ = io.WriteString(response, body)
+	}
 }
 
 func matchesIfNoneMatch(value string, etag string) bool {
@@ -102,13 +105,32 @@ func matchesIfNoneMatch(value string, etag string) bool {
 	}
 
 	target := removeWeakPrefix(etag)
-	for candidate := range strings.SplitSeq(value, ",") {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "*" || removeWeakPrefix(candidate) == target {
+	for value != "" {
+		value = strings.TrimSpace(value)
+		if value == "*" {
+			return true
+		}
+		if strings.HasPrefix(value, ",") {
+			value = value[1:]
+			continue
+		}
+		value = removeWeakPrefix(value)
+		if !strings.HasPrefix(value, `"`) {
+			return false
+		}
+		end := strings.IndexByte(value[1:], '"')
+		if end < 0 {
+			return false
+		}
+		candidate := value[:end+2]
+		value = strings.TrimSpace(value[end+2:])
+		if value != "" && value[0] != ',' {
+			return false
+		}
+		if candidate == target {
 			return true
 		}
 	}
-
 	return false
 }
 
@@ -120,46 +142,72 @@ func removeWeakPrefix(value string) string {
 	return value
 }
 
-func acceptsEncoding(value string, encoding string) bool {
-	explicitFound := false
-	explicitQuality := 0.0
-	wildcardFound := false
-	wildcardQuality := 0.0
-
-	for item := range strings.SplitSeq(value, ",") {
-		name, parameters, _ := strings.Cut(item, ";")
-		name = strings.TrimSpace(name)
-		quality := 1.0
-
-		for parameter := range strings.SplitSeq(parameters, ";") {
-			key, parameterValue, found := strings.Cut(strings.TrimSpace(parameter), "=")
-			if !found || !strings.EqualFold(strings.TrimSpace(key), "q") {
-				continue
+func selectPayload(values []string, data *cache.Data) ([]byte, string, string) {
+	br, gzip, identity, wildcard := -1, -1, -1, -1
+	for _, value := range values {
+		for item := range strings.SplitSeq(value, ",") {
+			name, parameters, hasQuality := strings.Cut(item, ";")
+			name = strings.TrimSpace(name)
+			quality := 1000
+			if hasQuality {
+				quality = parseQuality(parameters)
 			}
-
-			parsedQuality, err := strconv.ParseFloat(strings.TrimSpace(parameterValue), 64)
-			if err != nil || parsedQuality < 0 || parsedQuality > 1 {
-				quality = 0
-			} else {
-				quality = parsedQuality
-			}
-		}
-
-		if strings.EqualFold(name, encoding) {
-			explicitFound = true
-			if quality > explicitQuality {
-				explicitQuality = quality
-			}
-		} else if name == "*" {
-			wildcardFound = true
-			if quality > wildcardQuality {
-				wildcardQuality = quality
+			switch {
+			case strings.EqualFold(name, "br"):
+				br = max(br, quality)
+			case strings.EqualFold(name, "gzip"), strings.EqualFold(name, "x-gzip"):
+				gzip = max(gzip, quality)
+			case strings.EqualFold(name, "identity"):
+				identity = max(identity, quality)
+			case name == "*":
+				wildcard = max(wildcard, quality)
 			}
 		}
 	}
-
-	if explicitFound {
-		return explicitQuality > 0
+	if br < 0 {
+		br = wildcard
 	}
-	return wildcardFound && wildcardQuality > 0
+	if gzip < 0 {
+		gzip = wildcard
+	}
+	if data.BrotliPayload == nil {
+		br = 0
+	}
+	if data.GzipPayload == nil {
+		gzip = 0
+	}
+	if br > 0 && br >= gzip && br >= identity {
+		return data.BrotliPayload, "br", data.BrotliLength
+	}
+	if gzip > 0 && gzip >= identity {
+		return data.GzipPayload, "gzip", data.GzipLength
+	}
+	if identity == 0 || (identity < 0 && wildcard == 0) {
+		return nil, "", ""
+	}
+	return data.RawPayload, "", data.RawLength
+}
+
+func parseQuality(parameters string) int {
+	key, value, ok := strings.Cut(parameters, "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
+		return 0
+	}
+	value = strings.TrimSpace(value)
+	if len(value) == 0 || len(value) > 5 || (value[0] != '0' && value[0] != '1') || (len(value) > 1 && value[1] != '.') {
+		return 0
+	}
+	q := int(value[0]-'0') * 1000
+	place := 100
+	for i := 2; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return 0
+		}
+		q += int(value[i]-'0') * place
+		place /= 10
+	}
+	if q > 1000 {
+		return 0
+	}
+	return q
 }
