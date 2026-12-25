@@ -34,3 +34,22 @@ func BenchmarkCatalog(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkRejection(b *testing.B) {
+	mux := NewMux(cache.New())
+	for _, tc := range []struct{ method, target string }{
+		{"GET", "/missing"},
+		{"POST", "/api/servers"},
+		{"GET", "/a//missing?q=test"},
+		{"GET", "/api%2Fservers"},
+	} {
+		b.Run(tc.method+" "+tc.target, func(b *testing.B) {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			w := benchmarkWriter{make(http.Header)}
+			for b.Loop() {
+				clear(w.headers)
+				mux.ServeHTTP(w, req)
+			}
+		})
+	}
+}

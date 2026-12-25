@@ -9,11 +9,12 @@ import (
 	"nord-api/internal/cache"
 )
 
-const catalogCacheControl = "public, max-age=300"
+const (
+	catalogCacheControl = "public, max-age=300"
+	catalogMethods      = "GET, HEAD, OPTIONS"
+)
 
-func NewMux(store *cache.Store) *http.ServeMux {
-	mux := http.NewServeMux()
-
+func NewMux(store *cache.Store) http.Handler {
 	healthHandler := func(response http.ResponseWriter, request *http.Request) {
 		response.Header().Set("Cache-Control", "no-store")
 		response.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -35,11 +36,11 @@ func NewMux(store *cache.Store) *http.ServeMux {
 			headers[name] = values[i : i+1 : i+1]
 		}
 		set("Access-Control-Allow-Headers", "If-None-Match")
-		set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+		set("Access-Control-Allow-Methods", catalogMethods)
 		set("Access-Control-Allow-Origin", "*")
 		set("Access-Control-Max-Age", "86400")
 		if request.Method == http.MethodOptions {
-			set("Allow", "GET, HEAD, OPTIONS")
+			set("Allow", catalogMethods)
 			response.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -78,13 +79,31 @@ func NewMux(store *cache.Store) *http.ServeMux {
 		_, _ = response.Write(payload)
 	}
 
-	mux.HandleFunc("GET /health", healthHandler)
-	mux.HandleFunc("HEAD /health", healthHandler)
-	mux.HandleFunc("GET /api/servers", catalogHandler)
-	mux.HandleFunc("HEAD /api/servers", catalogHandler)
-	mux.HandleFunc("OPTIONS /api/servers", catalogHandler)
-
-	return mux
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.RawPath != "" {
+			response.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch request.URL.Path {
+		case "/health":
+			if request.Method == http.MethodGet || request.Method == http.MethodHead {
+				healthHandler(response, request)
+				return
+			}
+			response.Header().Set("Allow", "GET, HEAD")
+		case "/api/servers":
+			switch request.Method {
+			case http.MethodGet, http.MethodHead, http.MethodOptions:
+				catalogHandler(response, request)
+				return
+			}
+			response.Header().Set("Allow", catalogMethods)
+		default:
+			response.WriteHeader(http.StatusNotFound)
+			return
+		}
+		response.WriteHeader(http.StatusMethodNotAllowed)
+	})
 }
 
 func writeJSONError(response http.ResponseWriter, method string, status int, message string) {

@@ -190,3 +190,55 @@ func TestColdRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestRouteAdmission(t *testing.T) {
+	store := cache.New()
+	store.Set(&cache.Data{RawPayload: []byte("[]")})
+	server := httptest.NewServer(NewMux(store))
+	defer server.Close()
+	client := server.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	for _, tc := range []struct {
+		method, target string
+		status         int
+		allow, body    string
+	}{
+		{"GET", "/missing", 404, "", ""},
+		{"POST", "/missing", 404, "", ""},
+		{"GET", "/api//servers", 404, "", ""},
+		{"GET", "/other/../health", 404, "", ""},
+		{"GET", "/api/servers/", 404, "", ""},
+		{"GET", "/api%2Fservers", 404, "", ""},
+		{"GET", "/%61pi/servers", 404, "", ""},
+		{"GET", "/Health", 404, "", ""},
+		{"HEAD", "/", 404, "", ""},
+		{"OPTIONS", "/health", 405, "GET, HEAD", ""},
+		{"POST", "/api/servers", 405, "GET, HEAD, OPTIONS", ""},
+		{"GET", "/health?probe=1", 200, "", "OK"},
+		{"GET", "/api/servers?q=%2F", 200, "", "[]"},
+		{"HEAD", "/api/servers", 200, "", ""},
+		{"OPTIONS", "/api/servers", 204, "GET, HEAD, OPTIONS", ""},
+	} {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, server.URL+tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.StatusCode != tc.status || res.Header.Get("Allow") != tc.allow || string(body) != tc.body || res.Header.Get("Location") != "" {
+				t.Fatalf("status %d, headers %v, body %q", res.StatusCode, res.Header, body)
+			}
+			if tc.status >= 400 && res.Header.Get("Access-Control-Allow-Origin") != "" {
+				t.Fatal("rejected route received catalog headers")
+			}
+		})
+	}
+}
